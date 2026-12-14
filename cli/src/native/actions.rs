@@ -118,6 +118,11 @@ pub struct PendingConfirmation {
     flow: Option<Box<super::flow::Flow>>,
 }
 
+struct ConfirmReplay {
+    replay: Value,
+    previous_confirmed: std::collections::HashSet<String>,
+}
+
 #[derive(Debug, Clone)]
 struct ActiveProviderSession {
     session: providers::ProviderSession,
@@ -822,6 +827,8 @@ pub struct DaemonState {
     pub screencasting: bool,
     pub policy: Option<ActionPolicy>,
     pub pending_confirmation: Option<PendingConfirmation>,
+    /// Deferred replay for `confirm` so the outer `execute_command_flow` frame unwinds before replaying.
+    pending_confirm_replay: Option<ConfirmReplay>,
     /// A flow handed from a confirmation to the re-executed `flow_run`.
     preloaded_flow: Option<Box<super::flow::Flow>>,
     pub har_recording: bool,
@@ -1370,6 +1377,7 @@ impl DaemonState {
                 .as_deref()
                 .map(ActionPolicy::from_path),
             pending_confirmation: None,
+            pending_confirm_replay: None,
             preloaded_flow: None,
             har_recording: false,
             har_entries: Vec::new(),
@@ -4533,6 +4541,40 @@ fn dispatch_cdp_action<'a>(
     state: &'a mut DaemonState,
     run_flow: Option<Box<super::flow::Flow>>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>> {
+    if matches!(
+        action,
+        "flow_steps" | "flow_save" | "flow_run" | "flow_list"
+    ) {
+        return handle_flow_command(action, cmd, state, run_flow);
+    }
+    match action {
+        "navigate" | "poppy_join" | "read" | "cdp_url" | "inspect" | "content" | "evaluate"
+        | "close" | "snapshot" | "screenshot" | "click" | "dblclick" | "fill" | "type"
+        | "press" | "hover" | "scroll" | "select" | "check" | "uncheck" | "back" | "forward"
+        | "reload" | "cookies_get" | "cookies_set" | "cookies_clear" | "setcontent" | "headers"
+        | "offline" | "console" | "errors" | "session_info" | "state_save" | "state_load"
+        | "state_list" | "state_show" | "state_clear" | "state_clean" | "state_rename" => {
+            dispatch_cdp_core_action(action, cmd, state)
+        }
+        "trace_start" | "trace_stop" | "profiler_start" | "profiler_stop" | "recording_start"
+        | "recording_stop" | "recording_restart" | "pdf" | "tab_list" | "tab_new"
+        | "tab_switch" | "tab_close" | "tab_keep" | "viewport" | "useragent" | "user_agent"
+        | "set_media" | "download" | "diff_snapshot" | "diff_url" | "credentials_set"
+        | "credentials_get" | "credentials_delete" | "credentials_list" | "mouse" | "keyboard"
+        | "tap" | "bringtofront" | "timezone" | "locale" | "geolocation" | "permissions"
+        | "dialog" | "upload" | "addscript" | "addinitscript" | "removeinitscript" | "addstyle" => {
+            dispatch_cdp_session_action(action, cmd, state)
+        }
+        _ => dispatch_cdp_extended_action(action, cmd, state),
+    }
+}
+
+#[inline(never)]
+fn dispatch_cdp_core_action<'a>(
+    action: &'a str,
+    cmd: &'a Value,
+    state: &'a mut DaemonState,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>> {
     Box::pin(async move {
         match action {
             "navigate" => Box::pin(handle_navigate(cmd, state)).await,
@@ -4573,6 +4615,19 @@ fn dispatch_cdp_action<'a>(
                 state::dispatch_state_command(cmd)
                     .expect("dispatch_state_command must handle all state_* actions matched here")
             }
+            _ => unreachable!(),
+        }
+    })
+}
+
+#[inline(never)]
+fn dispatch_cdp_session_action<'a>(
+    action: &'a str,
+    cmd: &'a Value,
+    state: &'a mut DaemonState,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>> {
+    Box::pin(async move {
+        match action {
             "trace_start" => handle_trace_start(state).await,
             "trace_stop" => handle_trace_stop(cmd, state).await,
             "profiler_start" => handle_profiler_start(cmd, state).await,
@@ -4610,6 +4665,19 @@ fn dispatch_cdp_action<'a>(
             "addinitscript" => handle_addinitscript(cmd, state).await,
             "removeinitscript" => handle_removeinitscript(cmd, state).await,
             "addstyle" => handle_addstyle(cmd, state).await,
+            _ => unreachable!(),
+        }
+    })
+}
+
+#[inline(never)]
+fn dispatch_cdp_extended_action<'a>(
+    action: &'a str,
+    cmd: &'a Value,
+    state: &'a mut DaemonState,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>> {
+    Box::pin(async move {
+        match action {
             "react_tree" => handle_react_tree(cmd, state).await,
             "react_inspect" => handle_react_inspect(cmd, state).await,
             "react_renders_start" => handle_react_renders_start(cmd, state).await,
@@ -4652,9 +4720,6 @@ fn dispatch_cdp_action<'a>(
             "diff_screenshot" => handle_diff_screenshot(cmd, state).await,
             "video_start" => handle_video_start(cmd, state).await,
             "video_stop" => handle_video_stop(state).await,
-            "flow_steps" | "flow_save" | "flow_run" | "flow_list" => {
-                handle_flow_command(action, cmd, state, run_flow).await
-            }
             "har_start" => handle_har_start(cmd, state).await,
             "har_stop" => handle_har_stop(cmd, state).await,
             "route" => handle_route(cmd, state).await,
@@ -5164,7 +5229,17 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
         resp["code"] = json!("browser_quarantine");
         return resp;
     }
-    execute_command_flow(cmd, state).await
+    let mut resp = execute_command_flow(cmd, state).await;
+    if let Some(pending) = state.pending_confirm_replay.take() {
+        let result = Box::pin(execute_command_flow(&pending.replay, state)).await;
+        state.preloaded_flow = None;
+        state.confirmed_policy_actions = pending.previous_confirmed;
+        if let Some(data) = resp.get_mut("data").and_then(Value::as_object_mut) {
+            data.insert("result".to_string(), result);
+        }
+        inject_lifecycle(&mut resp, state, false, false, false);
+    }
+    resp
 }
 
 async fn execute_command_flow(cmd: &Value, state: &mut DaemonState) -> Value {
@@ -21276,11 +21351,12 @@ pub(crate) async fn handle_confirm(_cmd: &Value, state: &mut DaemonState) -> Res
     );
     state.preloaded_flow = pending.flow.clone();
     let replay = confirmation_replay_command(&pending.cmd);
-    let result = Box::pin(execute_command(&replay, state)).await;
-    state.preloaded_flow = None;
-    state.confirmed_policy_actions = previous_confirmed;
+    state.pending_confirm_replay = Some(ConfirmReplay {
+        replay,
+        previous_confirmed,
+    });
 
-    Ok(json!({ "confirmed": true, "action": pending.action, "result": result }))
+    Ok(json!({ "confirmed": true, "action": pending.action }))
 }
 
 /// The parked command as `confirm` replays it: without its action policy and
@@ -31941,7 +32017,10 @@ pub(crate) mod tests {
             "VbScRiPt:msgbox(1)",
             "  \x01vb\tscript:msgbox(1)",
         ] {
-            assert!(is_script_url(script_url), "expected script URL: {script_url:?}");
+            assert!(
+                is_script_url(script_url),
+                "expected script URL: {script_url:?}"
+            );
         }
 
         for safe_url in [
@@ -31954,7 +32033,10 @@ pub(crate) mod tests {
             "javascript",
             "",
         ] {
-            assert!(!is_script_url(safe_url), "unexpected script URL: {safe_url:?}");
+            assert!(
+                !is_script_url(safe_url),
+                "unexpected script URL: {safe_url:?}"
+            );
         }
     }
 
@@ -32385,7 +32467,10 @@ pub(crate) mod tests {
         )
         .await;
         assert_eq!(confirmed["success"], true, "{confirmed}");
-        assert_eq!(confirmed["data"]["confirmation_required"], true, "{confirmed}");
+        assert_eq!(
+            confirmed["data"]["confirmation_required"], true,
+            "{confirmed}"
+        );
         assert_eq!(confirmed["data"]["action"], "evaluate", "{confirmed}");
         assert!(state.pending_confirmation.is_some());
         state.pending_confirmation = None;
@@ -32410,7 +32495,12 @@ pub(crate) mod tests {
     #[test]
     fn test_should_blank_existing_url_blanks_non_http_and_hostless_schemes() {
         let filter = DomainFilter::new("example.com");
-        for keep in ["", "about:blank", "https://example.com/app", "http://example.com/"] {
+        for keep in [
+            "",
+            "about:blank",
+            "https://example.com/app",
+            "http://example.com/",
+        ] {
             assert!(!should_blank_existing_url(keep, &filter), "{keep:?}");
         }
         for blank in [

@@ -9632,7 +9632,10 @@ hydration: -  phases: 0  hydratedComponents: 0"
             snap.contains("[truncated: showing") || snap == "[truncated]",
             "snapshot should be truncated: {snap}"
         );
-        assert!(snap.chars().count() < 120, "snapshot stayed bounded: {snap}");
+        assert!(
+            snap.chars().count() < 120,
+            "snapshot stayed bounded: {snap}"
+        );
     }
 
     #[test]

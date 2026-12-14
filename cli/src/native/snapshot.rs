@@ -4249,7 +4249,14 @@ mod tests {
         };
 
         let ax_nodes = vec![
-            make_ax("0", "RootWebArea", "", None, vec![], vec!["1", "2", "3", "4"]),
+            make_ax(
+                "0",
+                "RootWebArea",
+                "",
+                None,
+                vec![],
+                vec!["1", "2", "3", "4"],
+            ),
             make_ax(
                 "1",
                 "textbox",
@@ -4320,23 +4327,24 @@ mod tests {
 
     #[test]
     fn test_deduplicates_static_text_through_merged_siblings_and_generic_wrappers() {
-        let make_ax = |id: &str, role: &str, name: &str, ignored: bool, children: Vec<&str>| AXNode {
-            node_id: id.to_string(),
-            role: Some(AXValue {
-                value_type: "role".to_string(),
-                value: Some(serde_json::json!(role)),
-            }),
-            name: Some(AXValue {
-                value_type: "computedString".to_string(),
-                value: Some(serde_json::json!(name)),
-            }),
-            value: None,
-            description: None,
-            properties: None,
-            child_ids: Some(children.into_iter().map(str::to_string).collect()),
-            backend_d_o_m_node_id: None,
-            ignored: ignored.then_some(true),
-        };
+        let make_ax =
+            |id: &str, role: &str, name: &str, ignored: bool, children: Vec<&str>| AXNode {
+                node_id: id.to_string(),
+                role: Some(AXValue {
+                    value_type: "role".to_string(),
+                    value: Some(serde_json::json!(role)),
+                }),
+                name: Some(AXValue {
+                    value_type: "computedString".to_string(),
+                    value: Some(serde_json::json!(name)),
+                }),
+                value: None,
+                description: None,
+                properties: None,
+                child_ids: Some(children.into_iter().map(str::to_string).collect()),
+                backend_d_o_m_node_id: None,
+                ignored: ignored.then_some(true),
+            };
 
         // button "Save Changes" > [ignored svg, generic > [StaticText "Save ", StaticText "Changes"]]
         let ax_nodes = vec![
@@ -4378,7 +4386,16 @@ mod tests {
         let item_text = make_node("StaticText", "First item", None);
         let button = campaign_ref_node("button", "Continue", "e1");
 
-        let nodes = vec![root, wrapper, list, button, item, marker, item_text, marker_text];
+        let nodes = vec![
+            root,
+            wrapper,
+            list,
+            button,
+            item,
+            marker,
+            item_text,
+            marker_text,
+        ];
         let compact = SnapshotOptions {
             compact: true,
             ..SnapshotOptions::default()
@@ -4739,9 +4756,7 @@ mod cdp_scope_regressions {
         };
         let (output, _) = snapshot_inner(&client, &options, None).await;
         assert!(
-            output
-                .tree
-                .contains("url=https://example.com/docs"),
+            output.tree.contains("url=https://example.com/docs"),
             "{}",
             output.tree
         );
