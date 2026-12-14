@@ -212,9 +212,9 @@ agent-browser --allowed-domains "example.com,*.example.com,github.com" open http
 export AGENT_BROWSER_ALLOWED_DOMAINS="example.com,*.example.com"
 ```
 
-Supports exact match (`github.com`) and wildcard prefix (`*.example.com`, which also matches the bare domain `example.com`). Both page navigations and sub-resource requests (scripts, images, fetch, XHR, etc.) to non-allowed domains are blocked. WebSocket and EventSource connections are blocked via constructor-level patching, and `sendBeacon` returns `false` for blocked destinations. Dedicated and shared workers are guarded with a bootstrap wrapper; if a page CSP forbids that wrapper, the worker fails closed rather than running without the allowlist guard. WebRTC peer connections are disabled entirely in supported Chromium sessions while the allowlist is active because STUN, TURN, and DNS traffic do not pass through CDP Fetch interception. Locally launched Chrome also uses `disable_non_proxied_udp` as a second layer. Pre-existing CDP sessions, auto-connect, Chrome profiles, direct-page provider plugins, agent-browser restore or state-file replay, raw Chrome args that select profiles, restore sessions, or open startup pages, iOS, and Safari reject this option because agent-browser cannot install equivalent containment before page scripts run. Non-http(s) sub-resources such as data URIs and blobs remain allowed. When a request is blocked, the command returns an error.
+Supports exact match (`github.com`) and wildcard prefix (`*.example.com`, which also matches the bare domain `example.com`). Both page navigations (including compound commands such as `diff url`, `vitals <url>`, `a11y <url>`, `record start <file> <url>`, and `auth login`) and sub-resource requests (scripts, images, fetch, XHR, etc.) to non-allowed domains are blocked. Non-HTTP(S) document navigations other than `about:blank` (such as `file:`, `ftp:`, `data:`, `chrome:`, and `javascript:`) are also rejected, even when paired with an allowed hostname, and existing non-HTTP tabs are blanked to `about:blank`. WebSocket and EventSource connections are blocked via constructor-level patching, and `sendBeacon` returns `false` for blocked destinations. Dedicated and shared workers are guarded with a bootstrap wrapper; if a page CSP forbids that wrapper, the worker fails closed rather than running without the allowlist guard. WebRTC peer connections are disabled entirely in supported Chromium sessions while the allowlist is active because STUN, TURN, and DNS traffic do not pass through CDP Fetch interception. Locally launched Chrome also uses `disable_non_proxied_udp` as a second layer. Pre-existing CDP sessions, auto-connect, Chrome profiles, direct-page provider plugins, agent-browser restore or state-file replay, raw Chrome args that select profiles, restore sessions, or open startup pages, iOS, and Safari reject this option because agent-browser cannot install equivalent containment before page scripts run. Non-http(s) sub-resources such as data URIs and blobs remain allowed. When a request is blocked, the command returns an error with `"code": "domain_blocked"` in `--json` mode.
 
-Firefox also blocks non-HTTP document navigations other than `about:blank` while the allowlist is active, and disables WebRTC through the `media.peerconnection.enabled` preference.
+Firefox enforces the same HTTP(S) document navigation rule and disables WebRTC through the `media.peerconnection.enabled` preference.
 
 An allowlist that is supplied but lists no domain is rejected: `--allowed-domains ""`, `--allowed-domains ","`, an empty `AGENT_BROWSER_ALLOWED_DOMAINS`, an empty `allowedDomains` config array, and an empty `allowedDomains` MCP array all fail with an error instead of running without containment, and a config file that sets `allowedDomains` to anything unusable (including `null` or `""`) fails to load instead of being skipped. Omit the option to run unrestricted. A live session cannot drop its allowlist: `--relaunch` keeps it and `close` removes it. `close` still works while `AGENT_BROWSER_ALLOWED_DOMAINS` is blank, with a warning.
 
@@ -268,7 +268,7 @@ A missing or invalid policy file blocks every command until it is fixed (`close 
 
 A `find` command is checked as two actions: its locator (`getbyrole`, `getbytext`, `getbylabel`, `getbyplaceholder`, `getbyalttext`, `getbytitle`, `getbytestid`, or `nth`) and the action it runs on the match (`click`, `fill`, `check`, `hover`, or `gettext` for `text`). A policy that denies `click` therefore also denies `find role button click`. A command that loads a page before it reads it is checked as `navigate` too: `a11y <url>`, `vitals` (which loads its URL, or reloads the current page when it has none), and `diff url`. `--confirm-actions` applies the same rules.
 
-A `wait` that runs page script is checked as `eval` as well as `wait`, so `wait --fn` stays denied, or asking for confirmation, whenever `eval` is. A `keyboard` command is checked as `fill` when it types text and as `interact` when it dispatches a key event, and a `keyboard` entry covers both. A `record start` or `record restart` that takes a URL is checked as `navigate` too, because it loads that URL first, and so is an `auth login` that loads a sign-in page. The state file commands (`state list`, `state show`, `state clear`, `state clean`, `state rename`) run through the daemon whenever a policy or confirmation gate is configured, so they answer to the `state` category like the rest.
+A `wait` that runs page script is checked as `eval` as well as `wait`, so `wait --fn` stays denied, or asking for confirmation, whenever `eval` is. Navigating to a `javascript:` or `vbscript:` URI (including mixed case, leading whitespace or control characters, or embedded tabs and newlines) is also checked as `eval` before reaching the browser, across `open`, `tab new`, `diff url`, `a11y`, `vitals`, `record start`/`restart`, and `auth login`. A `keyboard` command is checked as `fill` when it types text and as `interact` when it dispatches a key event, and a `keyboard` entry covers both. A `record start` or `record restart` that takes a URL is checked as `navigate` too, because it loads that URL first, and so is an `auth login` that loads a sign-in page. The state file commands (`state list`, `state show`, `state clear`, `state clean`, `state rename`) run through the daemon whenever a policy or confirmation gate is configured, so they answer to the `state` category like the rest. Policy denials include `"code": "policy_denied"` in `--json` responses.
 
 <table>
   <thead>
@@ -329,6 +329,23 @@ export AGENT_BROWSER_MAX_OUTPUT=50000
 ```
 
 Affected output types: `snapshot`, `get text`, `get html`, `eval`, `console`.
+
+In `--json` mode, `--max-output` bounds page-sourced string fields and arrays inside `data`, `error`, and `warning` on UTF-8 character boundaries while preserving valid JSON and short structural fields. When any field is truncated, the JSON envelope includes `"_truncated": true`.
+
+## Machine-readable error codes
+
+Failed commands in `--json` mode attach a `"code"` field for common security and control-flow errors alongside the human-readable `error` string, so orchestrators can distinguish hard security denials from retryable timeouts without parsing error text:
+
+<table>
+  <thead>
+    <tr><th>Code</th><th>Meaning</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>policy_denied</code></td><td>Blocked by <code>--action-policy</code> or an unreadable policy file</td></tr>
+    <tr><td><code>domain_blocked</code></td><td>Blocked by <code>--allowed-domains</code> due to an unlisted host, non-HTTP(S) scheme, or empty allowlist</td></tr>
+    <tr><td><code>timeout</code></td><td>Navigation, load-state wait, element wait, or browser protocol call exceeded its time budget</td></tr>
+  </tbody>
+</table>
 
 ## Environment Variables
 

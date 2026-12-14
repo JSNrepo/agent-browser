@@ -231,6 +231,118 @@ fn confirm_actions_eval_parks_script_waits() {
 }
 
 #[test]
+fn eval_deny_blocks_script_url_navigations() {
+    let session = Session::new(r#"{"default":"allow","deny":["evaluate"]}"#);
+    // An allowed HTTP navigation starts the daemon and proves `javascript:` in
+    // a query string is not falsely blocked.
+    let out = text(&session.command(&[], &["open", "https://example.com/?q=javascript:1"]));
+    assert!(!out.contains(DENIED), "normal HTTP URL: {out}");
+    assert!(out.contains(LAUNCH_FAILED), "{out}");
+
+    for url in [
+        "javascript:document.title='NAVIGATION_EXECUTED';void(0)",
+        "JAVASCRIPT:alert(1)",
+        "  \x01javascript:alert(1)",
+        "java\tscript:alert(1)",
+        "java\nscript:alert(1)",
+        "vbscript:msgbox(1)",
+    ] {
+        let response = session.send(json!({
+            "id": "script-nav",
+            "action": "navigate",
+            "url": url
+        }));
+        assert!(
+            response.contains("Action 'evaluate' denied by policy"),
+            "navigate {url:?}: {response}"
+        );
+    }
+
+    let tab_out = text(&session.command(&[], &["tab", "new", "javascript:alert(1)"]));
+    assert!(
+        tab_out.contains("Action 'evaluate' denied by policy"),
+        "tab new javascript: {tab_out}"
+    );
+
+    let tab_raw = session.send(json!({
+        "id": "script-tab",
+        "action": "tab_new",
+        "url": "JaVaScRiPt:alert(1)"
+    }));
+    assert!(
+        tab_raw.contains("Action 'evaluate' denied by policy"),
+        "raw tab_new javascript: {tab_raw}"
+    );
+}
+
+#[test]
+fn the_restrictive_docs_policy_denies_script_url_navigations() {
+    let session = Session::new(DOCS_POLICY);
+    let out = text(&session.command(&[], &["open", "https://example.com"]));
+    assert!(out.contains(LAUNCH_FAILED), "{out}");
+
+    let response = session.send(json!({
+        "id": "docs-script-nav",
+        "action": "navigate",
+        "url": "javascript:alert(1)"
+    }));
+    assert!(
+        response.contains("Action 'evaluate' denied by policy"),
+        "allow: [navigate] must not permit javascript: URIs: {response}"
+    );
+}
+
+#[test]
+fn script_url_navigation_respects_eval_confirmation_and_allow_policies() {
+    let session = Session::new(r#"{"default":"allow"}"#);
+    let out = text(&session.command(
+        &["--confirm-actions", "eval"],
+        &["tab", "new", "JaVaScRiPt:alert(1)"],
+    ));
+    assert!(out.contains("\"confirmation_required\":true"), "{out}");
+    assert!(
+        out.contains("\"action\":\"evaluate\""),
+        "confirm-actions eval should park script URL navigation: {out}"
+    );
+
+    // When evaluate is permitted, a javascript: navigation passes policy.
+    let session = Session::new(r#"{"default":"allow"}"#);
+    let out = text(&session.command(&[], &["tab", "new", "javascript:void(0)"]));
+    assert!(!out.contains(DENIED), "evaluate permitted: {out}");
+    assert!(out.contains(LAUNCH_FAILED), "{out}");
+}
+
+#[test]
+fn json_error_codes_and_max_output_bound_responses() {
+    let session = Session::new(r#"{"default":"allow","deny":["evaluate"]}"#);
+    let output = session.command(&["--max-output", "20"], &["eval", "1+1"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let parsed: Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|e| panic!("CLI --json --max-output must emit valid JSON: {e}: {stdout}"));
+    assert_eq!(parsed["success"], false, "{parsed}");
+    assert_eq!(parsed["code"], "policy_denied", "{parsed}");
+    assert_eq!(parsed["_truncated"], true, "{parsed}");
+    assert!(
+        parsed["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("[truncated: showing 20 of"),
+        "{parsed}"
+    );
+
+    let domain_session = Session::new(r#"{"default":"allow"}"#);
+    let domain_out = domain_session.command(
+        &["--allowed-domains", "example.com"],
+        &["read", "https://evil.example/private"],
+    );
+    let domain_stdout = String::from_utf8_lossy(&domain_out.stdout);
+    let domain_json: Value = serde_json::from_str(domain_stdout.trim())
+        .unwrap_or_else(|e| panic!("expected JSON response: {e}: {domain_stdout}"));
+    assert_eq!(domain_json["success"], false, "{domain_json}");
+    assert_eq!(domain_json["code"], "domain_blocked", "{domain_json}");
+}
+
+#[test]
 fn navigate_gates_a_recording_that_starts_on_a_url() {
     let session = Session::new(r#"{"default":"allow","deny":["navigate"]}"#);
     for take in ["start", "restart"] {

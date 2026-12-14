@@ -171,13 +171,25 @@ const ZERO_WIDTH_CHARS: &[char] = &[
 ];
 
 fn normalize_snapshot_name(name: &str) -> String {
-    name.chars()
-        .filter_map(|ch| match ch {
-            '\u{00A0}' => Some(' '),
-            ch if ZERO_WIDTH_CHARS.contains(&ch) => None,
-            ch => Some(ch),
-        })
-        .collect()
+    let mut out = String::with_capacity(name.len());
+    let mut pending_space = false;
+    for ch in name.chars() {
+        if ZERO_WIDTH_CHARS.contains(&ch) {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Longest displayed length of one hint component, in Unicode scalars.
@@ -516,6 +528,13 @@ struct TreeNode {
     selected: Option<bool>,
     disabled: Option<bool>,
     required: Option<bool>,
+    readonly: Option<bool>,
+    invalid: Option<String>,
+    pressed: Option<String>,
+    busy: Option<bool>,
+    value_min: Option<String>,
+    value_max: Option<String>,
+    ax_url: Option<String>,
     value_text: Option<String>,
     backend_node_id: Option<i64>,
     children: Vec<usize>,
@@ -542,6 +561,13 @@ impl TreeNode {
             selected: None,
             disabled: None,
             required: None,
+            readonly: None,
+            invalid: None,
+            pressed: None,
+            busy: None,
+            value_min: None,
+            value_max: None,
+            ax_url: None,
             value_text: None,
             backend_node_id: None,
             children: Vec::new(),
@@ -566,6 +592,13 @@ impl TreeNode {
         self.selected = None;
         self.disabled = None;
         self.required = None;
+        self.readonly = None;
+        self.invalid = None;
+        self.pressed = None;
+        self.busy = None;
+        self.value_min = None;
+        self.value_max = None;
+        self.ax_url = None;
         self.value_text = None;
         self.backend_node_id = None;
         self.children.clear();
@@ -575,6 +608,8 @@ impl TreeNode {
         self.ref_id = None;
         self.depth = 0;
         self.cursor_info = None;
+        self.hint = None;
+        self.hint_parts = None;
     }
 
     /// The name an interactive snapshot prints: the accessible name, or the cursor-interactive text when that is empty.
@@ -1204,15 +1239,24 @@ async fn take_snapshot_inner(
     apply_hint_displays(&mut tree_nodes);
 
     if options.urls {
-        let link_nodes: Vec<(usize, i64)> = tree_nodes
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| n.role == "link" && n.has_ref)
-            .filter_map(|(i, n)| n.backend_node_id.map(|bid| (i, bid)))
-            .collect();
-        let href = "function() { return this.href || ''; }";
-        for (idx, url) in call_on_nodes(client, effective_session_id, &link_nodes, href).await {
-            tree_nodes[idx].url = url.as_str().map(str::to_string);
+        let mut missing_link_nodes: Vec<(usize, i64)> = Vec::new();
+        for (i, n) in tree_nodes.iter_mut().enumerate() {
+            if n.role != "link" || !n.has_ref {
+                continue;
+            }
+            if let Some(url) = n.ax_url.clone() {
+                n.url = Some(url);
+            } else if let Some(bid) = n.backend_node_id {
+                missing_link_nodes.push((i, bid));
+            }
+        }
+        if !missing_link_nodes.is_empty() {
+            let href = "function() { return this.href || ''; }";
+            for (idx, url) in
+                call_on_nodes(client, effective_session_id, &missing_link_nodes, href).await
+            {
+                tree_nodes[idx].url = url.as_str().map(str::to_string);
+            }
         }
     }
 
@@ -1533,7 +1577,10 @@ pub async fn snapshot_from_ax_nodes_scoped<F: std::future::Future<Output = Vec<(
             .iter_mut()
             .filter(|n| n.role == "link" && n.has_ref)
         {
-            node.url = node.backend_node_id.and_then(|id| urls.get(&id).cloned());
+            node.url = node
+                .backend_node_id
+                .and_then(|id| urls.get(&id).cloned())
+                .or_else(|| node.ax_url.clone());
         }
     }
     let mut lines: Vec<RenderedLine> = Vec::new();
@@ -2286,8 +2333,7 @@ fn build_tree_with_index(
         let name = extract_ax_string(&node.name);
         let value_text = extract_ax_string_opt(&node.value);
 
-        let (level, checked, expanded, selected, disabled, required) =
-            extract_properties(&node.properties);
+        let props = extract_properties(&node.properties);
 
         if (node.ignored.unwrap_or(false) && role != "RootWebArea") || role == "InlineTextBox" {
             tree_nodes.push(TreeNode::empty());
@@ -2298,12 +2344,19 @@ fn build_tree_with_index(
             role,
             name,
             display_name: None,
-            level,
-            checked,
-            expanded,
-            selected,
-            disabled,
-            required,
+            level: props.level,
+            checked: props.checked,
+            expanded: props.expanded,
+            selected: props.selected,
+            disabled: props.disabled,
+            required: props.required,
+            readonly: props.readonly,
+            invalid: props.invalid,
+            pressed: props.pressed,
+            busy: props.busy,
+            value_min: props.value_min,
+            value_max: props.value_max,
+            ax_url: props.ax_url,
             value_text,
             backend_node_id: node.backend_d_o_m_node_id,
             children: Vec::new(),
@@ -2330,33 +2383,31 @@ fn build_tree_with_index(
         }
     }
 
-    // Process StaticText aggregation
+    let is_protected = |idx: usize| protected.is_some_and(|set| set.contains(&idx));
+
+    // Pass 1: Aggregate contiguous StaticText siblings in one buffer without intermediate clones.
     for i in 0..tree_nodes.len() {
-        if tree_nodes[i].role.is_empty() || tree_nodes[i].children.is_empty() {
+        if tree_nodes[i].role.is_empty() || tree_nodes[i].children.len() < 2 {
+            continue;
+        }
+        let has_static_text = tree_nodes[i]
+            .children
+            .iter()
+            .any(|&child_idx| tree_nodes[child_idx].role == "StaticText");
+        if !has_static_text {
             continue;
         }
 
         let children_indices: Vec<usize> = tree_nodes[i].children.clone();
-
-        // Continuous StaticText nodes at the same level are an artifact of HTML structure rather than semantic meaning.
-        // They typically represent a single continuous piece of text on the page that was split due to inline elements, formatting tags, or other structural reasons.
-        // Thus, continuous StaticText children are aggregated into the first one, without merging across
-        // explicit selector scope boundaries (`protected`) so selecting an inline text wrapper never
-        // clears it or absorbs neighboring text.
-        let is_protected = |idx: usize| protected.is_some_and(|set| set.contains(&idx));
         let mut start = 0;
         while start < children_indices.len() {
-            // Skip non-StaticText nodes
-            if tree_nodes[children_indices[start]].role != "StaticText" {
-                start += 1;
-                continue;
-            }
-            if is_protected(children_indices[start]) {
+            if tree_nodes[children_indices[start]].role != "StaticText"
+                || is_protected(children_indices[start])
+            {
                 start += 1;
                 continue;
             }
 
-            // Find the end of the current StaticText sequence
             let mut end = start + 1;
             while end < children_indices.len()
                 && tree_nodes[children_indices[end]].role == "StaticText"
@@ -2365,29 +2416,37 @@ fn build_tree_with_index(
                 end += 1;
             }
 
-            // If we have a sequence of at least two StaticText
             if end > start + 1 {
-                // Collect and aggregate all names from the sequence
-                let aggregated_name: String = (start..end)
-                    .map(|idx| tree_nodes[children_indices[idx]].name.clone())
-                    .collect();
-                // Always aggregate into the first node of the sequence
+                let total_len: usize = children_indices[start..end]
+                    .iter()
+                    .map(|&child_idx| tree_nodes[child_idx].name.len())
+                    .sum();
+                let mut aggregated_name = String::with_capacity(total_len);
+                for &child_idx in &children_indices[start..end] {
+                    aggregated_name.push_str(&tree_nodes[child_idx].name);
+                }
                 tree_nodes[children_indices[start]].name = aggregated_name;
-                // Clear the rest of the nodes in the sequence (from start+1 to end-1)
-                for j in (start + 1)..end {
-                    tree_nodes[children_indices[j]].clear();
+                for &cleared_idx in &children_indices[(start + 1)..end] {
+                    tree_nodes[cleared_idx].clear();
                 }
             }
             start = end;
         }
+    }
 
-        // Deduplicate redundant StaticText
-        if children_indices.len() == 1
-            && tree_nodes[children_indices[0]].role == "StaticText"
-            && !is_protected(children_indices[0])
-            && tree_nodes[i].name == tree_nodes[children_indices[0]].name
+    // Pass 2: Deduplicate redundant StaticText that verbatim repeats its ancestor's accessible
+    // name (including after contiguous merges, ignored icon siblings, or unnamed wrapper spans).
+    for i in 0..tree_nodes.len() {
+        if tree_nodes[i].role.is_empty()
+            || tree_nodes[i].role == "StaticText"
+            || tree_nodes[i].name.is_empty()
+            || tree_nodes[i].children.is_empty()
         {
-            tree_nodes[children_indices[0]].clear();
+            continue;
+        }
+        if let Some(redundant_idx) = find_redundant_static_text_child(&tree_nodes, i, &is_protected)
+        {
+            tree_nodes[redundant_idx].clear();
         }
     }
 
@@ -2433,10 +2492,73 @@ struct RenderedLine {
     iframe_parent: Option<String>,
 }
 
+fn find_redundant_static_text_child(
+    tree_nodes: &[TreeNode],
+    parent_idx: usize,
+    is_protected: &impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let parent_norm = normalize_snapshot_name(&tree_nodes[parent_idx].name);
+    if parent_norm.is_empty() {
+        return None;
+    }
+    let mut current = parent_idx;
+    for _ in 0..16 {
+        let mut active_child: Option<usize> = None;
+        for &child_idx in &tree_nodes[current].children {
+            let child = &tree_nodes[child_idx];
+            if child.role.is_empty() {
+                continue;
+            }
+            if child.role == "StaticText" && normalize_snapshot_name(&child.name).is_empty() {
+                continue;
+            }
+            if active_child.is_some() {
+                return None;
+            }
+            active_child = Some(child_idx);
+        }
+        let child_idx = active_child?;
+        if is_protected(child_idx) {
+            return None;
+        }
+        let child = &tree_nodes[child_idx];
+        if child.role == "StaticText" {
+            return (normalize_snapshot_name(&child.name) == parent_norm).then_some(child_idx);
+        }
+        if matches!(child.role.as_str(), "generic" | "none" | "presentation")
+            && child.name.is_empty()
+        {
+            current = child_idx;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+fn active_child_count(nodes: &[TreeNode], children: &[usize]) -> usize {
+    children
+        .iter()
+        .filter(|&&child_idx| {
+            let Some(child) = nodes.get(child_idx) else {
+                return false;
+            };
+            !child.role.is_empty()
+                && !(child.role == "StaticText" && normalize_snapshot_name(&child.name).is_empty())
+        })
+        .count()
+}
+
 fn lines_to_text(lines: &[RenderedLine]) -> String {
-    let mut output = String::new();
+    let capacity: usize = lines
+        .iter()
+        .map(|line| line.indent * 2 + line.text.len() + 1)
+        .sum();
+    let mut output = String::with_capacity(capacity);
     for line in lines {
-        output.push_str(&"  ".repeat(line.indent));
+        for _ in 0..line.indent {
+            output.push_str("  ");
+        }
         output.push_str(&line.text);
         output.push('\n');
     }
@@ -2472,9 +2594,22 @@ fn render_tree(
         visited[idx] = true;
         let node = &nodes[idx];
 
+        if options.compact && node.role == "ListMarker" && !node.has_ref {
+            continue;
+        }
+
+        let is_transparent_generic = node.role == "generic"
+            && !node.has_ref
+            && node.name.is_empty()
+            && (options.compact || active_child_count(nodes, &node.children) <= 1);
+        let is_presentational_wrapper = matches!(node.role.as_str(), "none" | "presentation")
+            && !node.has_ref
+            && node.name.is_empty();
+
         if node.role.is_empty()
-            || (node.role == "generic" && !node.has_ref && node.children.len() <= 1)
-            || (node.role == "StaticText" && normalize_snapshot_name(&node.name).trim().is_empty())
+            || is_transparent_generic
+            || is_presentational_wrapper
+            || (node.role == "StaticText" && normalize_snapshot_name(&node.name).is_empty())
         {
             for &child in node.children.iter().rev() {
                 stack.push((child, indent));
@@ -2515,10 +2650,13 @@ fn render_tree(
         } else {
             ""
         };
-        if !unescaped_display_name.is_empty() {
-            if let Ok(display_name) =
-                serde_json::to_string(&normalize_snapshot_name(unescaped_display_name))
-            {
+        let normalized_display_name = if !unescaped_display_name.is_empty() {
+            normalize_snapshot_name(unescaped_display_name)
+        } else {
+            String::new()
+        };
+        if !normalized_display_name.is_empty() {
+            if let Ok(display_name) = serde_json::to_string(&normalized_display_name) {
                 line.push_str(&format!(" {}", display_name));
             }
         }
@@ -2549,6 +2687,28 @@ fn render_tree(
                 attrs.push("required".to_string());
             }
         }
+        if node.readonly == Some(true) {
+            attrs.push("readonly".to_string());
+        }
+        if let Some(ref invalid) = node.invalid {
+            if invalid.eq_ignore_ascii_case("true") {
+                attrs.push("invalid".to_string());
+            } else {
+                attrs.push(format!("invalid={}", invalid));
+            }
+        }
+        if let Some(ref pressed) = node.pressed {
+            attrs.push(format!("pressed={}", pressed));
+        }
+        if node.busy == Some(true) {
+            attrs.push("busy".to_string());
+        }
+        if let Some(ref value_min) = node.value_min {
+            attrs.push(format!("min={}", value_min));
+        }
+        if let Some(ref value_max) = node.value_max {
+            attrs.push(format!("max={}", value_max));
+        }
 
         if let Some(ref ref_id) = node.ref_id {
             attrs.push(format!("ref={}", ref_id));
@@ -2575,8 +2735,9 @@ fn render_tree(
         }
 
         if let Some(ref val) = node.value_text {
-            if !val.is_empty() && val != &node.name {
-                line.push_str(&format!(": {}", val));
+            let normalized_val = normalize_snapshot_name(val);
+            if !normalized_val.is_empty() && normalized_val != normalized_display_name {
+                line.push_str(&format!(": {}", normalized_val));
             }
         }
 
@@ -2778,54 +2939,106 @@ fn extract_ax_string_opt(value: &Option<AXValue>) -> Option<String> {
     }
 }
 
-type NodeProperties = (
-    Option<i64>,    // level
-    Option<String>, // checked
-    Option<bool>,   // expanded
-    Option<bool>,   // selected
-    Option<bool>,   // disabled
-    Option<bool>,   // required
-);
+#[derive(Default)]
+struct ExtractedProperties {
+    level: Option<i64>,
+    checked: Option<String>,
+    expanded: Option<bool>,
+    selected: Option<bool>,
+    disabled: Option<bool>,
+    required: Option<bool>,
+    readonly: Option<bool>,
+    invalid: Option<String>,
+    pressed: Option<String>,
+    busy: Option<bool>,
+    value_min: Option<String>,
+    value_max: Option<String>,
+    ax_url: Option<String>,
+}
 
-fn extract_properties(props: &Option<Vec<AXProperty>>) -> NodeProperties {
-    let mut level = None;
-    let mut checked = None;
-    let mut expanded = None;
-    let mut selected = None;
-    let mut disabled = None;
-    let mut required = None;
+fn extract_ax_scalar(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn extract_properties(props: &Option<Vec<AXProperty>>) -> ExtractedProperties {
+    let mut extracted = ExtractedProperties::default();
 
     if let Some(properties) = props {
         for prop in properties {
             match prop.name.as_str() {
                 "level" => {
-                    level = prop.value.value.as_ref().and_then(|v| v.as_i64());
+                    extracted.level = prop.value.value.as_ref().and_then(|v| v.as_i64());
                 }
                 "checked" => {
-                    checked = prop.value.value.as_ref().map(|v| match v {
+                    extracted.checked = prop.value.value.as_ref().map(|v| match v {
                         Value::String(s) => s.clone(),
                         Value::Bool(b) => b.to_string(),
                         _ => "false".to_string(),
                     });
                 }
                 "expanded" => {
-                    expanded = prop.value.value.as_ref().and_then(|v| v.as_bool());
+                    extracted.expanded = prop.value.value.as_ref().and_then(|v| v.as_bool());
                 }
                 "selected" => {
-                    selected = prop.value.value.as_ref().and_then(|v| v.as_bool());
+                    extracted.selected = prop.value.value.as_ref().and_then(|v| v.as_bool());
                 }
                 "disabled" => {
-                    disabled = prop.value.value.as_ref().and_then(|v| v.as_bool());
+                    extracted.disabled = prop.value.value.as_ref().and_then(|v| v.as_bool());
                 }
                 "required" => {
-                    required = prop.value.value.as_ref().and_then(|v| v.as_bool());
+                    extracted.required = prop.value.value.as_ref().and_then(|v| v.as_bool());
+                }
+                "readonly" => {
+                    extracted.readonly = prop.value.value.as_ref().and_then(|v| v.as_bool());
+                }
+                "invalid" => {
+                    extracted.invalid = prop.value.value.as_ref().and_then(|v| match v {
+                        Value::Bool(true) => Some("true".to_string()),
+                        Value::String(s) if !s.is_empty() && !s.eq_ignore_ascii_case("false") => {
+                            Some(s.clone())
+                        }
+                        _ => None,
+                    });
+                }
+                "pressed" => {
+                    extracted.pressed = prop.value.value.as_ref().and_then(|v| match v {
+                        Value::String(s) if !s.is_empty() => Some(s.clone()),
+                        Value::Bool(b) => Some(b.to_string()),
+                        _ => None,
+                    });
+                }
+                "busy" => {
+                    extracted.busy = prop.value.value.as_ref().and_then(|v| v.as_bool());
+                }
+                "valuemin" => {
+                    extracted.value_min = extract_ax_scalar(prop.value.value.as_ref());
+                }
+                "valuemax" => {
+                    extracted.value_max = extract_ax_scalar(prop.value.value.as_ref());
+                }
+                "url" => {
+                    extracted.ax_url = prop
+                        .value
+                        .value
+                        .as_ref()
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
                 }
                 _ => {}
             }
         }
     }
 
-    (level, checked, expanded, selected, disabled, required)
+    extracted
 }
 
 /// Build the set of texts to de-duplicate cursor-interactive elements against.
@@ -3986,6 +4199,201 @@ mod tests {
             hints.push(hint);
         }
     }
+
+    #[test]
+    fn test_normalize_snapshot_name_collapses_whitespace_and_newlines() {
+        assert_eq!(
+            normalize_snapshot_name("  Save\n\t   Changes \r\n "),
+            "Save Changes"
+        );
+        assert_eq!(
+            normalize_snapshot_name("\u{200B}  Hello\u{00A0}\u{00A0}World  "),
+            "Hello World"
+        );
+        assert_eq!(normalize_snapshot_name("   \n\t\u{200B}  "), "");
+    }
+
+    #[test]
+    fn test_render_extended_accessibility_states_and_normalized_values() {
+        let ax_prop = |name: &str, value: Value| AXProperty {
+            name: name.to_string(),
+            value: AXValue {
+                value_type: "value".to_string(),
+                value: Some(value),
+            },
+        };
+        let make_ax = |id: &str,
+                       role: &str,
+                       name: &str,
+                       value: Option<&str>,
+                       props: Vec<AXProperty>,
+                       children: Vec<&str>| AXNode {
+            node_id: id.to_string(),
+            role: Some(AXValue {
+                value_type: "role".to_string(),
+                value: Some(serde_json::json!(role)),
+            }),
+            name: Some(AXValue {
+                value_type: "computedString".to_string(),
+                value: Some(serde_json::json!(name)),
+            }),
+            value: value.map(|v| AXValue {
+                value_type: "string".to_string(),
+                value: Some(serde_json::json!(v)),
+            }),
+            description: None,
+            properties: (!props.is_empty()).then_some(props),
+            child_ids: Some(children.into_iter().map(str::to_string).collect()),
+            backend_d_o_m_node_id: None,
+            ignored: None,
+        };
+
+        let ax_nodes = vec![
+            make_ax("0", "RootWebArea", "", None, vec![], vec!["1", "2", "3", "4"]),
+            make_ax(
+                "1",
+                "textbox",
+                "Email",
+                Some("bad@\nexample.com  "),
+                vec![
+                    ax_prop("readonly", serde_json::json!(true)),
+                    ax_prop("invalid", serde_json::json!("true")),
+                ],
+                vec![],
+            ),
+            make_ax(
+                "2",
+                "button",
+                "Bold",
+                None,
+                vec![ax_prop("pressed", serde_json::json!("true"))],
+                vec![],
+            ),
+            make_ax(
+                "3",
+                "slider",
+                "Volume",
+                Some("50"),
+                vec![
+                    ax_prop("valuemin", serde_json::json!(0)),
+                    ax_prop("valuemax", serde_json::json!(100)),
+                    ax_prop("invalid", serde_json::json!("false")),
+                ],
+                vec![],
+            ),
+            make_ax(
+                "4",
+                "region",
+                "Results",
+                None,
+                vec![ax_prop("busy", serde_json::json!(true))],
+                vec![],
+            ),
+        ];
+
+        let (tree, roots) = build_tree(&ax_nodes);
+        let mut lines = Vec::new();
+        render_roots(&tree, &roots, &mut lines, &SnapshotOptions::default());
+        let rendered = lines_to_text(&lines);
+
+        assert!(
+            rendered.contains("- textbox \"Email\" [readonly, invalid]: bad@ example.com"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("- button \"Bold\" [pressed=true]"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("- slider \"Volume\" [min=0, max=100]: 50"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("Volume\" [min=0, max=100, invalid"),
+            "invalid=false should be omitted: {rendered}"
+        );
+        assert!(
+            rendered.contains("- region \"Results\" [busy]"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn test_deduplicates_static_text_through_merged_siblings_and_generic_wrappers() {
+        let make_ax = |id: &str, role: &str, name: &str, ignored: bool, children: Vec<&str>| AXNode {
+            node_id: id.to_string(),
+            role: Some(AXValue {
+                value_type: "role".to_string(),
+                value: Some(serde_json::json!(role)),
+            }),
+            name: Some(AXValue {
+                value_type: "computedString".to_string(),
+                value: Some(serde_json::json!(name)),
+            }),
+            value: None,
+            description: None,
+            properties: None,
+            child_ids: Some(children.into_iter().map(str::to_string).collect()),
+            backend_d_o_m_node_id: None,
+            ignored: ignored.then_some(true),
+        };
+
+        // button "Save Changes" > [ignored svg, generic > [StaticText "Save ", StaticText "Changes"]]
+        let ax_nodes = vec![
+            make_ax("0", "RootWebArea", "", false, vec!["1"]),
+            make_ax("1", "button", "Save Changes", false, vec!["2", "3"]),
+            make_ax("2", "image", "", true, vec![]),
+            make_ax("3", "generic", "", false, vec!["4", "5"]),
+            make_ax("4", "StaticText", "Save ", false, vec![]),
+            make_ax("5", "StaticText", "Changes", false, vec![]),
+        ];
+
+        let (tree, roots) = build_tree(&ax_nodes);
+        let mut lines = Vec::new();
+        render_roots(&tree, &roots, &mut lines, &SnapshotOptions::default());
+        let rendered = lines_to_text(&lines);
+
+        assert_eq!(rendered.trim(), "- button \"Save Changes\"");
+    }
+
+    #[test]
+    fn test_compact_mode_flattens_unnamed_generics_and_list_markers() {
+        let mut root = TreeNode::empty();
+        root.role = "RootWebArea".to_string();
+        root.children = vec![1];
+
+        let mut wrapper = make_node("generic", "", None);
+        wrapper.children = vec![2, 3];
+
+        let mut list = make_node("list", "", None);
+        list.children = vec![4];
+
+        let mut item = make_node("listitem", "", None);
+        item.children = vec![5, 6];
+
+        let mut marker = make_node("ListMarker", "• ", None);
+        marker.children = vec![7];
+
+        let marker_text = make_node("StaticText", "• ", None);
+        let item_text = make_node("StaticText", "First item", None);
+        let button = campaign_ref_node("button", "Continue", "e1");
+
+        let nodes = vec![root, wrapper, list, button, item, marker, item_text, marker_text];
+        let compact = SnapshotOptions {
+            compact: true,
+            ..SnapshotOptions::default()
+        };
+        let mut lines = Vec::new();
+        render_roots(&nodes, &[0], &mut lines, &compact);
+        let output = finish_snapshot(lines, &compact);
+
+        assert!(!output.tree.contains("- generic"), "{}", output.tree);
+        assert!(!output.tree.contains("ListMarker"), "{}", output.tree);
+        assert!(!output.tree.contains("•"), "{}", output.tree);
+        assert!(output.tree.contains("First item"), "{}", output.tree);
+        assert!(output.tree.contains("Continue"), "{}", output.tree);
+        assert_eq!(output.refs, vec!["e1"]);
+    }
 }
 
 #[cfg(test)]
@@ -4305,6 +4713,48 @@ mod cdp_scope_regressions {
             .await
             .0;
         assert_eq!(scoped.tree.trim(), "- StaticText \"World\"");
+    }
+
+    /// `--urls` uses Chrome's AX `url` property directly in Rust without issuing JS
+    /// `DOM.resolveNode` or `Runtime.callFunctionOn` round-trips for links that carry it.
+    #[tokio::test]
+    async fn take_snapshot_inner_uses_ax_url_property_without_js_round_trips() {
+        let capture = json!({"nodes": [
+            ax("0", "RootWebArea", "", &["1"], 1),
+            {
+                "nodeId": "1",
+                "role": {"type": "role", "value": "link"},
+                "name": {"type": "computedString", "value": "Docs"},
+                "properties": [
+                    {"name": "url", "value": {"type": "string", "value": "https://example.com/docs"}}
+                ],
+                "childIds": [],
+                "backendDOMNodeId": 10,
+            }
+        ]});
+        let (client, requests) = mock_cdp_with(capture).await;
+        let options = SnapshotOptions {
+            urls: true,
+            ..SnapshotOptions::default()
+        };
+        let (output, _) = snapshot_inner(&client, &options, None).await;
+        assert!(
+            output
+                .tree
+                .contains("url=https://example.com/docs"),
+            "{}",
+            output.tree
+        );
+        let methods: Vec<String> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(method, _)| method.clone())
+            .collect();
+        assert!(
+            !methods.iter().any(|m| m == "DOM.resolveNode"),
+            "AX url should skip DOM.resolveNode JS lookups: {methods:?}"
+        );
     }
 }
 

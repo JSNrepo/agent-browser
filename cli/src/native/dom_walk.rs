@@ -293,6 +293,19 @@ const properties = (el, r, depth) => {
   else if (call(el, 'getAttribute', 'aria-selected') === 'true') p.selected = true;
   if (call(el, 'matches', ':disabled') || call(el, 'getAttribute', 'aria-disabled') === 'true') p.disabled = true;
   if (get(el, 'required') || call(el, 'getAttribute', 'aria-required') === 'true') p.required = true;
+  if (get(el, 'readOnly') || call(el, 'getAttribute', 'aria-readonly') === 'true') p.readonly = true;
+  const invalid = (call(el, 'getAttribute', 'aria-invalid') || '').trim();
+  if (invalid && invalid.toLowerCase() !== 'false') p.invalid = invalid;
+  else { try { if (call(el, 'matches', ':user-invalid')) p.invalid = 'true'; } catch (e) {} }
+  const pressed = call(el, 'getAttribute', 'aria-pressed');
+  if (pressed === 'true' || pressed === 'false' || pressed === 'mixed') p.pressed = pressed;
+  if (call(el, 'getAttribute', 'aria-busy') === 'true') p.busy = true;
+  if (['slider', 'spinbutton', 'progressbar', 'meter'].includes(r)) {
+    const vmin = call(el, 'getAttribute', 'aria-valuemin') || call(el, 'getAttribute', 'min');
+    const vmax = call(el, 'getAttribute', 'aria-valuemax') || call(el, 'getAttribute', 'max');
+    if (vmin !== null && vmin.trim() !== '') p.valuemin = vmin.trim();
+    if (vmax !== null && vmax.trim() !== '') p.valuemax = vmax.trim();
+  }
   return p;
 };
 const value = (el, r) => {

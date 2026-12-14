@@ -3,7 +3,10 @@
   "version": "0.45.1",
   "description": "Browser automation CLI for AI agents",
   "type": "module",
-  "packageManager": "pnpm@11.1.3",
+  "workspaces": [
+    "packages/dashboard",
+    "packages/@agent-browser/cli-*"
+  ],
   "engines": {
     "node": ">=22.0.0"
   },
@@ -19,6 +22,9 @@
     "agent-browser": "./bin/agent-browser.js"
   },
   "scripts": {
+    "dev": "npm run dev --workspace=packages/dashboard",
+    "build": "npm run build --workspace=packages/dashboard",
+    "start": "npm run start --workspace=packages/dashboard",
     "mcp-tools:sync": "cd cli && AGENT_BROWSER_UPDATE_MCP_TOOLS=1 cargo test --bin agent-browser mcp_tool_catalog_snapshot",
     "version:sync": "node scripts/sync-version.js",
     "version": "npm run version:sync && git add cli/Cargo.toml",
@@ -31,8 +37,8 @@
     "release": "npm run version:sync && npm run build:all-platforms && npm publish",
     "postinstall": "node scripts/postinstall.js",
     "test:launcher": "node --test test/launcher.test.mjs test/install.test.mjs test/react-renders.test.mjs",
-    "build:dashboard": "cd packages/dashboard && pnpm build",
-    "build:source": "pnpm install --frozen-lockfile --filter dashboard && pnpm run build:dashboard && pnpm run build:native"
+    "build:dashboard": "npm run build --workspace=packages/dashboard",
+    "build:source": "npm install --workspace=packages/dashboard && npm run build:dashboard && npm run build:native"
   },
   "keywords": [
     "browser",
@@ -53,13 +59,13 @@
   },
   "homepage": "https://agent-browser.dev",
   "optionalDependencies": {
-    "@agent-browser/cli-darwin-arm64": "workspace:*",
-    "@agent-browser/cli-darwin-x64": "workspace:*",
-    "@agent-browser/cli-linux-x64-gnu": "workspace:*",
-    "@agent-browser/cli-linux-arm64-gnu": "workspace:*",
-    "@agent-browser/cli-linux-x64-musl": "workspace:*",
-    "@agent-browser/cli-linux-arm64-musl": "workspace:*",
-    "@agent-browser/cli-win32-x64-msvc": "workspace:*"
+    "@agent-browser/cli-darwin-arm64": "*",
+    "@agent-browser/cli-darwin-x64": "*",
+    "@agent-browser/cli-linux-x64-gnu": "*",
+    "@agent-browser/cli-linux-arm64-gnu": "*",
+    "@agent-browser/cli-linux-x64-musl": "*",
+    "@agent-browser/cli-linux-arm64-musl": "*",
+    "@agent-browser/cli-win32-x64-msvc": "*"
   },
   "devDependencies": {}
 }

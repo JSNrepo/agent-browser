@@ -71,6 +71,32 @@ pub(crate) fn ensure_code(message: String, code: &str) -> String {
     }
 }
 
+/// Classifies common daemon failures that do not carry an explicit `<code>: `
+/// prefix into stable machine-readable codes (`policy_denied`,
+/// `domain_blocked`, `timeout`) without changing the human-readable message.
+pub(crate) fn inferred_code(error: &str) -> Option<&'static str> {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("denied by policy") || lower.contains("action policy failed to load") {
+        return Some("policy_denied");
+    }
+    if lower.contains("is not in the allowed domains list")
+        || lower.contains("blocked by the domain filter")
+        || lower.contains("not allowed by the domain filter")
+        || lower.starts_with("allowed domains list is empty")
+    {
+        return Some("domain_blocked");
+    }
+    if lower.contains("timed out")
+        || lower.starts_with("timeout ")
+        || lower.starts_with("timeout:")
+        || lower.contains("exceeded timeout")
+        || lower.contains("timeout exceeded")
+    {
+        return Some("timeout");
+    }
+    None
+}
+
 /// The failure for an engine binary the caller pointed at that does not exist.
 pub(crate) fn engine_not_installed(label: &str, path: &std::path::Path) -> String {
     format!(
@@ -144,5 +170,43 @@ mod tests {
             ),
             "engine_not_installed: gone"
         );
+    }
+
+    #[test]
+    fn inferred_codes_classify_policy_domain_and_timeout_failures() {
+        for msg in [
+            "Action 'evaluate' denied by policy: Action 'evaluate' is denied by policy",
+            "Action 'navigate' denied by policy: action policy failed to load: bad json",
+        ] {
+            assert_eq!(inferred_code(msg), Some("policy_denied"), "{msg}");
+        }
+
+        for msg in [
+            "Domain 'evil.example' is not in the allowed domains list",
+            "Navigation to https://evil.example/ was blocked by the domain filter",
+            "URL scheme 'file' is not allowed by the domain filter",
+            "Allowed domains list is empty. Pass at least one domain pattern.",
+            "flow 'login' step 2: Domain 'evil.example' is not in the allowed domains list",
+        ] {
+            assert_eq!(inferred_code(msg), Some("domain_blocked"), "{msg}");
+        }
+
+        for msg in [
+            "Timed out after 10000ms waiting for load state 'load'",
+            "Wait timed out after 5000ms",
+            "CDP command timed out: Page.navigate",
+            "Timeout waiting for selector #submit",
+        ] {
+            assert_eq!(inferred_code(msg), Some("timeout"), "{msg}");
+        }
+
+        for msg in [
+            "Invalid --timeout value: abc",
+            "Element not found: #missing",
+            "",
+        ] {
+            assert_eq!(inferred_code(msg), None, "{msg}");
+        }
+        assert_eq!(precondition_code("timeout: x"), None);
     }
 }

@@ -3,7 +3,7 @@ import type { NextConfig } from "next";
 const DAEMON_ORIGIN = process.env.DAEMON_URL || "http://localhost:4848";
 
 const config: NextConfig = {
-  output: "export",
+  output: "standalone",
   images: { unoptimized: true },
   devIndicators: false,
   env: {

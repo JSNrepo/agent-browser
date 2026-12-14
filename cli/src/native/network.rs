@@ -168,7 +168,7 @@ impl DomainFilter {
         false
     }
 
-    /// Fails unless `url`'s host is in the list. `about:blank` has no host, so it always passes.
+    /// Fails unless `url` is `about:blank` or an HTTP(S) URL whose host is in the list.
     pub fn check_url(&self, url: &str) -> Result<(), String> {
         if url == "about:blank" {
             return Ok(());
@@ -177,6 +177,12 @@ impl DomainFilter {
             return Err(EMPTY_ALLOWED_DOMAINS_ERROR.to_string());
         }
         let parsed = url::Url::parse(url).map_err(|_| format!("Invalid URL: {}", url))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(format!(
+                "URL scheme '{}' is not allowed by the domain filter",
+                parsed.scheme()
+            ));
+        }
         let hostname = parsed
             .host_str()
             .ok_or_else(|| format!("No hostname in URL: {}", url))?;
@@ -219,18 +225,14 @@ pub async fn sanitize_existing_pages(
         if page.url.is_empty() || page.url == "about:blank" {
             continue;
         }
-        if let Ok(parsed) = url::Url::parse(&page.url) {
-            if let Some(hostname) = parsed.host_str() {
-                if !filter.is_allowed(hostname) {
-                    let _ = client
-                        .send_command(
-                            "Page.navigate",
-                            Some(json!({ "url": "about:blank" })),
-                            Some(&page.session_id),
-                        )
-                        .await;
-                }
-            }
+        if filter.check_url(&page.url).is_err() {
+            let _ = client
+                .send_command(
+                    "Page.navigate",
+                    Some(json!({ "url": "about:blank" })),
+                    Some(&page.session_id),
+                )
+                .await;
         }
     }
 }
@@ -1477,6 +1479,29 @@ mod tests {
         );
         assert!(filter.check_url("data:text/html,hi").is_err());
         assert!(check_navigation_allowed(None, "https://evil.example/").is_ok());
+    }
+
+    #[test]
+    fn navigation_rejects_non_http_schemes_even_for_allowed_hosts() {
+        let filter = DomainFilter::new("example.com, localhost");
+        assert!(filter.check_url("http://example.com/").is_ok());
+        assert!(filter.check_url("https://localhost:3000/").is_ok());
+
+        for (url, scheme) in [
+            ("file://example.com/etc/passwd", "file"),
+            ("file:///etc/passwd", "file"),
+            ("ftp://example.com/archive.tar.gz", "ftp"),
+            ("javascript:alert(1)", "javascript"),
+            ("chrome://settings", "chrome"),
+            ("view-source:https://example.com/", "view-source"),
+        ] {
+            let err = filter.check_url(url).unwrap_err();
+            assert_eq!(
+                err,
+                format!("URL scheme '{scheme}' is not allowed by the domain filter"),
+                "{url}"
+            );
+        }
     }
 
     #[test]

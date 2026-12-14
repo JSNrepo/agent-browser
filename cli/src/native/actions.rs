@@ -4809,10 +4809,53 @@ fn keyboard_types_text(cmd: &Value) -> bool {
     )
 }
 
+/// Whether `url` uses a script-executing URI scheme (`javascript:` or
+/// `vbscript:`) under WHATWG URL parsing rules, including mixed case, leading
+/// C0 controls or spaces, and embedded ASCII tabs or newlines.
+fn is_script_url(url: &str) -> bool {
+    if let Ok(parsed) = url::Url::parse(url) {
+        return matches!(parsed.scheme(), "javascript" | "vbscript");
+    }
+    let trimmed = url.trim_start_matches(|c: char| c <= '\x20');
+    let Some((raw_scheme, _)) = trimmed.split_once(':') else {
+        return false;
+    };
+    let scheme: String = raw_scheme
+        .chars()
+        .filter(|&c| c > '\x1f')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    matches!(scheme.as_str(), "javascript" | "vbscript")
+}
+
+/// Whether a command navigates to a script-executing URL (`javascript:` or
+/// `vbscript:`), so the `evaluate` policy and confirmation gates apply before
+/// the browser receives the URL.
+fn navigates_to_script_url(action: &str, cmd: &Value) -> bool {
+    let url = cmd.get("url").and_then(Value::as_str);
+    match action {
+        "navigate" | "a11y" | "vitals" => url.is_some_and(is_script_url),
+        "tab_new" | "recording_start" | "recording_restart" => {
+            url.filter(|u| !u.is_empty()).is_some_and(is_script_url)
+        }
+        "diff_url" => ["url1", "url2"]
+            .into_iter()
+            .filter_map(|key| cmd.get(key).and_then(Value::as_str))
+            .any(is_script_url),
+        "auth_login" => {
+            !cmd.get("noNavigate")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                && url.is_some_and(is_script_url)
+        }
+        _ => false,
+    }
+}
+
 /// Every action a command performs, so policy and confirmation gates check each one. A command
-/// that navigates first is also checked as `navigate`, a `wait` that runs page script as
-/// `evaluate`, a `keyboard` command as `keyboard_type` or `keyboard_key`, and a `find` command as
-/// the standalone action it runs on the match.
+/// that navigates first is also checked as `navigate`, a `wait` or navigation that runs page
+/// script as `evaluate`, a `keyboard` command as `keyboard_type` or `keyboard_key`, and a `find`
+/// command as the standalone action it runs on the match.
 fn policy_actions_for_command(
     cmd: &Value,
     action: &str,
@@ -4834,12 +4877,22 @@ fn policy_actions_for_command(
     if action == "state_load" {
         actions.push("navigate".to_string());
     }
+    if action == "tab_new"
+        && cmd
+            .get("url")
+            .and_then(Value::as_str)
+            .is_some_and(|url| !url.is_empty())
+    {
+        actions.push("navigate".to_string());
+    }
     // `wait --fn` and `waitforfunction` run page script until the expression is
-    // true, so the eval deny and confirmation gates cover them beside the wait
-    // gate. A wait on a selector, a duration, text, a URL or a load state stays
-    // a plain wait.
+    // true, and navigating to a `javascript:` or `vbscript:` URL executes
+    // script in the page context, so the eval deny and confirmation gates cover
+    // them beside the primary action. A wait on a selector, a duration, text, a
+    // URL or a load state stays a plain wait.
     if matches!(action, "waitforfunction" | "addscript" | "setcontent")
         || (action == "wait" && waits_for_script(cmd))
+        || navigates_to_script_url(action, cmd)
     {
         actions.push("evaluate".to_string());
     }
@@ -4858,14 +4911,6 @@ fn policy_actions_for_command(
             "keyboard_key"
         }
         .to_string();
-    }
-    if action == "tab_new"
-        && cmd
-            .get("url")
-            .and_then(Value::as_str)
-            .is_some_and(|url| !url.is_empty())
-    {
-        actions.push("navigate".to_string());
     }
     if FIND_SUBACTION_COMMANDS.contains(&action) {
         let subaction = cmd
@@ -6350,14 +6395,7 @@ fn should_blank_existing_url(url: &str, filter: &DomainFilter) -> bool {
     if url.is_empty() || url == "about:blank" {
         return false;
     }
-    url::Url::parse(url)
-        .ok()
-        .and_then(|parsed| {
-            parsed
-                .host_str()
-                .map(|hostname| !filter.is_allowed(hostname))
-        })
-        .unwrap_or(false)
+    filter.check_url(url).is_err()
 }
 
 fn network_controls_required(filter: Option<&DomainFilter>, handle_auth_requests: bool) -> bool {
@@ -13545,6 +13583,9 @@ async fn handle_diff_url(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         .and_then(|v| v.as_str())
         .ok_or("Missing 'url2' parameter")?;
 
+    state.ensure_navigation_allowed(url1).await?;
+    state.ensure_navigation_allowed(url2).await?;
+
     let wait_until = cmd
         .get("waitUntil")
         .and_then(|v| v.as_str())
@@ -15202,8 +15243,13 @@ async fn handle_react_suspense(cmd: &Value, state: &DaemonState) -> Result<Value
 }
 
 async fn handle_vitals(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let target = cmd.get("url").and_then(|v| v.as_str()).map(String::from);
+    if let Some(url) = target.as_deref() {
+        state.ensure_navigation_allowed(url).await?;
+    }
+
     // Install observers BEFORE the navigation/reload that we want to measure.
-    // The script is idempotent — a no-op if already installed on the current page.
+    // The script is idempotent; it is a no-op if already installed on the current page.
     {
         let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
         let _ = mgr.evaluate(react::scripts::VITALS_INIT, None).await?;
@@ -15220,7 +15266,6 @@ async fn handle_vitals(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
 
     // Navigate to the target URL (or reload the current page) to trigger a
     // full page load the observers can capture.
-    let target = cmd.get("url").and_then(|v| v.as_str()).map(String::from);
     if let Some(url) = target {
         let timeout_ms = state.default_timeout_ms;
         let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
@@ -22124,7 +22169,11 @@ fn error_response(id: &str, error: &str) -> Value {
     } else if let Some((code, _)) = error.split_once(": ") {
         if code.starts_with("webmcp_") {
             resp["code"] = json!(code);
+        } else if let Some(code) = error_code::inferred_code(error) {
+            resp["code"] = json!(code);
         }
+    } else if let Some(code) = error_code::inferred_code(error) {
+        resp["code"] = json!(code);
     }
     resp
 }
@@ -31876,6 +31925,130 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_is_script_url_detects_obfuscated_schemes_without_false_positives() {
+        for script_url in [
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(1)",
+            "JaVaScRiPt:document.title='x';void(0)",
+            "  javascript:alert(1)",
+            "  \x01javascript:alert(1)",
+            "java\tscript:alert(1)",
+            "java\nscript:alert(1)",
+            "java\r\nscript:alert(1)",
+            "  \x00\tjava\nscript\r:alert(1)",
+            "javascript:",
+            "vbscript:msgbox(1)",
+            "VbScRiPt:msgbox(1)",
+            "  \x01vb\tscript:msgbox(1)",
+        ] {
+            assert!(is_script_url(script_url), "expected script URL: {script_url:?}");
+        }
+
+        for safe_url in [
+            "https://example.com/?q=javascript:1",
+            "https://example.com/javascript:alert(1)",
+            "http://127.0.0.1:8080/#javascript:alert(1)",
+            "about:blank",
+            "data:text/html,<script>1</script>",
+            "/relative/javascript:alert(1)",
+            "javascript",
+            "",
+        ] {
+            assert!(!is_script_url(safe_url), "unexpected script URL: {safe_url:?}");
+        }
+    }
+
+    #[test]
+    fn test_policy_actions_require_evaluate_for_script_url_navigations() {
+        let actions = |cmd: Value| {
+            let action = cmd["action"].as_str().unwrap().to_string();
+            policy_actions_for_command(&cmd, &action, false, None, None, &Running::from_env(), None)
+        };
+
+        for script_url in [
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(1)",
+            "  \x01javascript:alert(1)",
+            "java\tscript:alert(1)",
+            "java\nscript:alert(1)",
+            "vbscript:msgbox(1)",
+        ] {
+            assert_eq!(
+                actions(json!({ "action": "navigate", "url": script_url })),
+                ["navigate", "evaluate"],
+                "{script_url:?}"
+            );
+            assert_eq!(
+                actions(json!({ "action": "tab_new", "url": script_url })),
+                ["tab_new", "navigate", "evaluate"],
+                "{script_url:?}"
+            );
+        }
+
+        assert_eq!(
+            actions(json!({ "action": "navigate", "url": "https://example.com/?q=javascript:1" })),
+            ["navigate"]
+        );
+        assert_eq!(
+            actions(json!({
+                "action": "diff_url",
+                "url1": "https://example.com",
+                "url2": "javascript:alert(1)"
+            })),
+            ["diff_url", "navigate", "evaluate"]
+        );
+        assert_eq!(
+            actions(json!({
+                "action": "diff_url",
+                "url1": "javascript:alert(1)",
+                "url2": "https://example.com"
+            })),
+            ["diff_url", "navigate", "evaluate"]
+        );
+        assert_eq!(
+            actions(json!({
+                "action": "diff_url",
+                "url1": "https://a.example",
+                "url2": "https://b.example"
+            })),
+            ["diff_url", "navigate"]
+        );
+        for action in ["a11y", "vitals", "recording_start", "recording_restart"] {
+            assert_eq!(
+                actions(json!({ "action": action, "url": "JaVaScRiPt:alert(1)" })),
+                [action, "navigate", "evaluate"],
+                "{action}"
+            );
+        }
+        assert_eq!(
+            actions(json!({
+                "action": "auth_login",
+                "name": "site",
+                "url": "javascript:alert(1)"
+            })),
+            ["auth_login", "navigate", "evaluate"]
+        );
+        assert_eq!(
+            actions(json!({
+                "action": "auth_login",
+                "name": "site",
+                "url": "javascript:alert(1)",
+                "noNavigate": true
+            })),
+            ["auth_login"]
+        );
+        // `wait --url` and `waitforurl` match patterns rather than navigating.
+        assert_eq!(
+            actions(json!({ "action": "wait", "url": "javascript:alert(1)" })),
+            ["wait"]
+        );
+        assert_eq!(
+            actions(json!({ "action": "waitforurl", "url": "javascript:alert(1)" })),
+            ["waitforurl"]
+        );
+    }
+
+    #[test]
     fn test_policy_actions_gate_state_load_as_navigate() {
         let cmd = json!({ "action": "state_load", "path": "state.json" });
         let actions = |protocol| {
@@ -32121,6 +32294,212 @@ pub(crate) mod tests {
         assert_eq!(resp["success"], false);
         assert!(resp["error"].as_str().unwrap().contains("navigate"));
         assert!(state.browser.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_policy_gates_script_url_navigation_by_evaluate_policy() {
+        let (client, calls) = mock_cdp(|request| match request["method"].as_str() {
+            Some("Page.navigate") => Ok(json!({ "frameId": "page" })),
+            Some("Runtime.evaluate") => {
+                Ok(json!({ "result": { "type": "string", "value": "https://example.com/" } }))
+            }
+            _ => Ok(json!({})),
+        })
+        .await;
+        let mut browser = BrowserManager::for_test(client, "ws://127.0.0.1:0".to_string());
+        browser.add_page(super::super::browser::PageInfo {
+            tab_id: 1,
+            label: None,
+            target_id: "page".to_string(),
+            session_id: "session".to_string(),
+            url: "https://example.com/".to_string(),
+            title: "Baseline".to_string(),
+            target_type: "page".to_string(),
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join("policy.json");
+        fs::write(&policy_path, r#"{"default":"allow","deny":["evaluate"]}"#).unwrap();
+
+        let (_env, mut state) = isolated_state();
+        state.browser = Some(browser);
+        state.policy = Some(ActionPolicy::load(policy_path.to_str().unwrap()).unwrap());
+
+        for cmd in [
+            json!({
+                "action": "navigate",
+                "id": "js-1",
+                "url": "javascript:document.title='PWNED';void(0)"
+            }),
+            json!({ "action": "navigate", "id": "js-2", "url": "JaVaScRiPt:alert(1)" }),
+            json!({ "action": "navigate", "id": "js-3", "url": "  \x01javascript:alert(1)" }),
+            json!({ "action": "navigate", "id": "js-4", "url": "java\tscript:alert(1)" }),
+            json!({ "action": "navigate", "id": "js-5", "url": "java\nscript:alert(1)" }),
+            json!({ "action": "navigate", "id": "js-6", "url": "vbscript:msgbox(1)" }),
+            json!({ "action": "tab_new", "id": "js-tab", "url": "javascript:alert(1)" }),
+        ] {
+            let resp = execute_command(&cmd, &mut state).await;
+            assert_eq!(resp["success"], false, "{cmd}: {resp}");
+            assert!(
+                resp["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("Action 'evaluate' denied by policy"),
+                "{cmd}: {resp}"
+            );
+        }
+
+        assert!(
+            !calls.lock().unwrap().iter().any(|c| matches!(
+                c["method"].as_str(),
+                Some("Page.navigate" | "Target.createTarget")
+            )),
+            "denied script navigations must never reach CDP"
+        );
+
+        // Ordinary HTTP URLs containing `javascript:` in the query remain allowed.
+        let ok_http = execute_command(
+            &json!({
+                "action": "navigate",
+                "id": "http-ok",
+                "url": "https://example.com/?q=javascript:1"
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(ok_http["success"], true, "{ok_http}");
+        assert!(calls.lock().unwrap().iter().any(|c| {
+            c["method"] == "Page.navigate"
+                && c["params"]["url"] == "https://example.com/?q=javascript:1"
+        }));
+
+        // Confirmation rules for `evaluate` park script navigations before CDP dispatch.
+        fs::write(&policy_path, r#"{"default":"allow","confirm":["eval"]}"#).unwrap();
+        let confirmed = execute_command(
+            &json!({
+                "action": "navigate",
+                "id": "js-confirm",
+                "url": "JAVASCRIPT:void(0)"
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(confirmed["success"], true, "{confirmed}");
+        assert_eq!(confirmed["data"]["confirmation_required"], true, "{confirmed}");
+        assert_eq!(confirmed["data"]["action"], "evaluate", "{confirmed}");
+        assert!(state.pending_confirmation.is_some());
+        state.pending_confirmation = None;
+
+        // When `evaluate` is permitted, script navigation follows existing behavior.
+        fs::write(&policy_path, r#"{"default":"allow"}"#).unwrap();
+        let allowed = execute_command(
+            &json!({
+                "action": "navigate",
+                "id": "js-allow",
+                "url": "javascript:void(0)"
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(allowed["success"], true, "{allowed}");
+        assert!(calls.lock().unwrap().iter().any(|c| {
+            c["method"] == "Page.navigate" && c["params"]["url"] == "javascript:void(0)"
+        }));
+    }
+
+    #[test]
+    fn test_should_blank_existing_url_blanks_non_http_and_hostless_schemes() {
+        let filter = DomainFilter::new("example.com");
+        for keep in ["", "about:blank", "https://example.com/app", "http://example.com/"] {
+            assert!(!should_blank_existing_url(keep, &filter), "{keep:?}");
+        }
+        for blank in [
+            "https://evil.example/",
+            "file:///etc/passwd",
+            "file://example.com/etc/passwd",
+            "data:text/html,<script>1</script>",
+            "chrome://settings",
+            "view-source:https://example.com/",
+        ] {
+            assert!(should_blank_existing_url(blank, &filter), "{blank:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_domain_filter_blocks_diff_url_and_vitals_with_domain_blocked_code() {
+        let (client, calls) = mock_cdp(|request| match request["method"].as_str() {
+            Some("Page.navigate") => Ok(json!({ "frameId": "page" })),
+            _ => Ok(json!({})),
+        })
+        .await;
+        let mut browser = BrowserManager::for_test(client, "ws://127.0.0.1:0".to_string());
+        browser.add_page(super::super::browser::PageInfo {
+            tab_id: 1,
+            label: None,
+            target_id: "page".to_string(),
+            session_id: "session".to_string(),
+            url: "https://example.com/".to_string(),
+            title: "Baseline".to_string(),
+            target_type: "page".to_string(),
+        });
+
+        let (_env, mut state) = isolated_state();
+        state.browser = Some(browser);
+        {
+            let mut df = state.domain_filter.write().await;
+            *df = Some(DomainFilter::new("example.com"));
+        }
+
+        for cmd in [
+            json!({
+                "action": "diff_url",
+                "id": "diff-blocked-url2",
+                "url1": "https://example.com/a",
+                "url2": "https://evil.example/b"
+            }),
+            json!({
+                "action": "diff_url",
+                "id": "diff-blocked-scheme",
+                "url1": "file://example.com/etc/passwd",
+                "url2": "https://example.com/b"
+            }),
+            json!({
+                "action": "vitals",
+                "id": "vitals-blocked-host",
+                "url": "https://evil.example/"
+            }),
+            json!({
+                "action": "vitals",
+                "id": "vitals-blocked-scheme",
+                "url": "file://example.com/etc/passwd"
+            }),
+        ] {
+            let resp = execute_command(&cmd, &mut state).await;
+            assert_eq!(resp["success"], false, "{cmd}: {resp}");
+            assert_eq!(resp["code"], "domain_blocked", "{cmd}: {resp}");
+        }
+
+        assert!(
+            !calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c["method"].as_str() == Some("Page.navigate")),
+            "blocked diff_url and vitals navigations must never reach CDP"
+        );
+
+        let policy_err = error_response(
+            "p1",
+            "Action 'evaluate' denied by policy: Action 'evaluate' is denied by policy",
+        );
+        assert_eq!(policy_err["code"], "policy_denied");
+
+        let timeout_err = error_response("t1", "Wait timed out after 5000ms");
+        assert_eq!(timeout_err["code"], "timeout");
+
+        // Explicit declared codes keep precedence over inferred timeout matching.
+        let declared_err = error_response("d1", "tab_gone: bound tab timed out");
+        assert_eq!(declared_err["code"], "tab_gone");
     }
 
     #[tokio::test]

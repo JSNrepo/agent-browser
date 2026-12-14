@@ -2005,28 +2005,164 @@ fn neutralize_boundary_markers(text: &str, nonce: &str) -> String {
         .join("\n")
 }
 
+fn is_structural_json_key(key: &str) -> bool {
+    matches!(
+        key,
+        "id" | "action"
+            | "mode"
+            | "type"
+            | "format"
+            | "targetId"
+            | "sessionId"
+            | "tabId"
+            | "ref"
+            | "role"
+            | "tag"
+            | "method"
+            | "status"
+            | "statusText"
+            | "resourceType"
+            | "requestId"
+            | "confirmation_id"
+            | "code"
+    )
+}
+
+fn json_contains_nonempty_string(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(s) => !s.is_empty(),
+        serde_json::Value::Array(items) => items.iter().any(json_contains_nonempty_string),
+        serde_json::Value::Object(map) => map
+            .iter()
+            .filter(|(key, _)| !is_structural_json_key(key))
+            .any(|(_, val)| json_contains_nonempty_string(val)),
+        _ => false,
+    }
+}
+
+/// Truncates page-sourced string values inside a JSON payload on UTF-8
+/// character boundaries so total string content stays within `remaining`
+/// characters while preserving valid JSON and short structural fields.
+fn truncate_json_value_with_budget(
+    value: &mut serde_json::Value,
+    remaining: &mut usize,
+    notice_emitted: &mut bool,
+) -> bool {
+    match value {
+        serde_json::Value::String(s) => {
+            let char_count = s.chars().count();
+            if char_count <= *remaining {
+                *remaining -= char_count;
+                false
+            } else {
+                let keep = *remaining;
+                *remaining = 0;
+                if keep == 0 && *notice_emitted {
+                    *s = "[truncated]".to_string();
+                } else {
+                    let byte_offset = s
+                        .char_indices()
+                        .nth(keep)
+                        .map(|(i, _)| i)
+                        .unwrap_or(s.len());
+                    *s = format!(
+                        "{}\n[truncated: showing {} of {} chars. Use --max-output to adjust]",
+                        &s[..byte_offset],
+                        keep,
+                        char_count
+                    );
+                    *notice_emitted = true;
+                }
+                true
+            }
+        }
+        serde_json::Value::Array(items) => {
+            let mut truncated = false;
+            let mut kept = 0usize;
+            for item in items.iter_mut() {
+                if *remaining == 0 && json_contains_nonempty_string(item) {
+                    truncated = true;
+                    break;
+                }
+                if truncate_json_value_with_budget(item, remaining, notice_emitted) {
+                    truncated = true;
+                }
+                kept += 1;
+            }
+            if kept < items.len() {
+                items.truncate(kept);
+                truncated = true;
+            }
+            truncated
+        }
+        serde_json::Value::Object(map) => {
+            let mut truncated = false;
+            for (key, val) in map.iter_mut() {
+                if is_structural_json_key(key) {
+                    continue;
+                }
+                if truncate_json_value_with_budget(val, remaining, notice_emitted) {
+                    truncated = true;
+                }
+            }
+            truncated
+        }
+        _ => false,
+    }
+}
+
+fn format_json_response(resp: &Response, opts: &OutputOptions) -> String {
+    if !opts.content_boundaries && opts.max_output.is_none() {
+        return serde_json::to_string(resp).unwrap_or_default();
+    }
+
+    let mut json_val = serde_json::to_value(resp).unwrap_or_default();
+    if let Some(obj) = json_val.as_object_mut() {
+        let origin = opts.content_boundaries.then(|| {
+            obj.get("data")
+                .and_then(boundary_origin)
+                .map(|raw| {
+                    if opts.max_output.is_some() {
+                        bounded_observation_origin(raw, opts.max_output)
+                    } else {
+                        raw.to_string()
+                    }
+                })
+                .unwrap_or_else(|| "unknown".to_string())
+        });
+
+        if let Some(limit) = opts.max_output {
+            let mut remaining = limit;
+            let mut notice_emitted = false;
+            let mut truncated = false;
+            for key in ["data", "error", "warning"] {
+                if let Some(field) = obj.get_mut(key) {
+                    truncated |=
+                        truncate_json_value_with_budget(field, &mut remaining, &mut notice_emitted);
+                }
+            }
+            if truncated {
+                obj.insert("_truncated".to_string(), serde_json::Value::Bool(true));
+            }
+        }
+
+        if let Some(origin) = origin {
+            let nonce = get_boundary_nonce();
+            obj.insert(
+                "_boundary".to_string(),
+                serde_json::json!({
+                    "nonce": nonce,
+                    "origin": origin,
+                }),
+            );
+        }
+    }
+    serde_json::to_string(&json_val).unwrap_or_default()
+}
+
 fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOptions) {
     if opts.json {
-        if opts.content_boundaries {
-            let mut json_val = serde_json::to_value(resp).unwrap_or_default();
-            if let Some(obj) = json_val.as_object_mut() {
-                let nonce = get_boundary_nonce();
-                let origin = obj
-                    .get("data")
-                    .and_then(boundary_origin)
-                    .unwrap_or("unknown");
-                obj.insert(
-                    "_boundary".to_string(),
-                    serde_json::json!({
-                        "nonce": nonce,
-                        "origin": origin,
-                    }),
-                );
-            }
-            println!("{}", serde_json::to_string(&json_val).unwrap_or_default());
-        } else {
-            println!("{}", serde_json::to_string(resp).unwrap_or_default());
-        }
+        println!("{}", format_json_response(resp, opts));
         // JSON mode includes the warning field in the JSON payload already
         return;
     }
@@ -9460,5 +9596,82 @@ hydration: -  phases: 0  hydratedComponents: 0"
             "path": "/tmp/report.pdf"
         });
         assert!(super::format_state_show_text(&download).is_none());
+    }
+
+    #[test]
+    fn test_format_json_response_enforces_max_output_with_valid_utf8_json() {
+        let resp = crate::connection::Response {
+            success: true,
+            data: Some(serde_json::json!({
+                "origin": "https://example.com/very/long/path",
+                "mode": "full",
+                "type": "alert",
+                "snapshot": "é".repeat(80),
+            })),
+            ..Default::default()
+        };
+        let opts = super::OutputOptions {
+            json: true,
+            content_boundaries: true,
+            max_output: Some(40),
+        };
+
+        let raw = super::format_json_response(&resp, &opts);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&raw).expect("truncated JSON response must remain valid JSON");
+
+        assert_eq!(parsed["success"], true);
+        assert_eq!(parsed["_truncated"], true);
+        assert_eq!(parsed["data"]["mode"], "full");
+        assert_eq!(parsed["data"]["type"], "alert");
+        assert!(parsed["_boundary"]["nonce"].as_str().is_some());
+        assert_eq!(parsed["_boundary"]["origin"], "https://example.com");
+
+        let snap = parsed["data"]["snapshot"].as_str().unwrap();
+        assert!(
+            snap.contains("[truncated: showing") || snap == "[truncated]",
+            "snapshot should be truncated: {snap}"
+        );
+        assert!(snap.chars().count() < 120, "snapshot stayed bounded: {snap}");
+    }
+
+    #[test]
+    fn test_format_json_response_bounds_arrays_and_omits_marker_when_within_limit() {
+        let big = crate::connection::Response {
+            success: true,
+            data: Some(serde_json::json!({
+                "messages": (0..20)
+                    .map(|i| {
+                        serde_json::json!({
+                            "type": "log",
+                            "text": format!("msg-{i:02}-{}", "x".repeat(20))
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })),
+            ..Default::default()
+        };
+        let bounded_opts = super::OutputOptions {
+            json: true,
+            content_boundaries: false,
+            max_output: Some(50),
+        };
+        let parsed_big: serde_json::Value =
+            serde_json::from_str(&super::format_json_response(&big, &bounded_opts))
+                .expect("array truncation must produce valid JSON");
+        assert_eq!(parsed_big["_truncated"], true);
+        let messages = parsed_big["data"]["messages"].as_array().unwrap();
+        assert!(messages.len() < 20, "array should be capped: {messages:?}");
+
+        let small = crate::connection::Response {
+            success: true,
+            data: Some(serde_json::json!({ "text": "hello" })),
+            ..Default::default()
+        };
+        let parsed_small: serde_json::Value =
+            serde_json::from_str(&super::format_json_response(&small, &bounded_opts))
+                .expect("small JSON remains valid");
+        assert!(parsed_small.get("_truncated").is_none());
+        assert_eq!(parsed_small["data"]["text"], "hello");
     }
 }

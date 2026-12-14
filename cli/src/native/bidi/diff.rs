@@ -76,6 +76,8 @@ pub async fn diff_url(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         .and_then(Value::as_str)
         .ok_or("Missing 'url2' parameter")?
         .to_string();
+    state.ensure_navigation_allowed(&url1).await?;
+    state.ensure_navigation_allowed(&url2).await?;
     let wait_until = cmd
         .get("waitUntil")
         .and_then(Value::as_str)
